@@ -53,6 +53,9 @@
     const cards = getCards();
     for (const c of cards) { const j = parseCard(c); if (job.id && j.id === job.id) return c; }
     for (const c of cards) { const j = parseCard(c); if (j.name === job.name && (!job.company || j.company === job.company)) return c; }
+    if (job.link) {
+      for (const c of cards) { const a = c.querySelector('a[href*="/job_detail/"]'); if (a && a.href === job.link) return c; }
+    }
     return null;
   }
 
@@ -86,6 +89,9 @@
   async function openJD(job) {
     const card = findCardByJob(job);
     if (!card) return { success: false, error: '未找到岗位卡片' };
+    // 先关掉可能已打开的详情面板，再点卡片确保刷新
+    document.querySelector('.job-detail-box [class*="close"], .detail-box-close')?.click();
+    await sleep(300);
     card.scrollIntoView({ block: 'center' });
     await sleep(400);
     card.click();

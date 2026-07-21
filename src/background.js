@@ -207,16 +207,23 @@ function buildSearchUrl(cfg) {
   // 行业/规模：BOSS 代码不确定，暂不加入（错误代码会导致搜不到任何岗位）
   return 'https://www.zhipin.com/web/geek/jobs?' + params.toString();
 }
-async function ensureTab(url) {
-  let tabs = await chrome.tabs.query({ url: '*://*.zhipin.com/*' });
-  let tab = tabs[0];
-  if (!tab) tab = await chrome.tabs.create({ url: url });
-  else await chrome.tabs.update(tab.id, { url: url });
+async function ensureTab(url, keepAlive) {
+  if (keepAlive) {
+    let tabs = await chrome.tabs.query({ url: '*://*.zhipin.com/*' });
+    let tab = tabs.find(t => t.url && t.url.indexOf('/web/geek/jobs') >= 0);
+    if (!tab) tab = tabs[0];
+    if (!tab) tab = await chrome.tabs.create({ url: url });
+    else await chrome.tabs.update(tab.id, { url: url });
+    await waitTabComplete(tab.id);
+    await sleep(2000);
+    return tab;
+  }
+  const tab = await chrome.tabs.create({ url: url });
   await waitTabComplete(tab.id);
   await sleep(2000);
   return tab;
 }
-async function getSearchTab(cfg) { return ensureTab(buildSearchUrl(cfg)); }
+async function getSearchTab(cfg) { return ensureTab(buildSearchUrl(cfg), true); }
 function curUrl(tabId) { return new Promise(res => chrome.tabs.get(tabId, t => res((t && t.url) || ''))); }
 
 // ── 流程：收集 + 筛选 ──
@@ -284,11 +291,10 @@ async function runCollect() {
   chrome.runtime.sendMessage({ type: 'SCREENED', screened: state.screened }).catch(() => {});
 }
 
-// ── 流程：投递（单个闭环：建联→进聊天页→发图片+招呼语→回搜索页→下一个）──
+// ── 流程：投递（单个闭环：建联→进聊天页→发图片+招呼语→下一个）──
 async function runDeliver(jobIds) {
   state.aborted = false; state.paused = false; state.results = [];
   state.phase = 'delivering'; pushPhase();
-  // SW 可能在审核期间被回收，内存丢了就从存储读回
   if (!state.jobs.length) { const d = await chrome.storage.local.get(['sw_jobs', 'sw_greetings']); state.jobs = d.sw_jobs || []; state.greetings = d.sw_greetings || {}; }
   const cfg = await getCfg();
   if (!cfg.resumeImage) log('未上传简历图片，将只发招呼语', 'warn');
@@ -303,32 +309,36 @@ async function runDeliver(jobIds) {
     if (!job) { log('[' + (k + 1) + '/' + ids.length + '] 找不到岗位数据，跳过', 'warn'); continue; }
     log('[' + (k + 1) + '/' + ids.length + '] ' + job.name + ' - ' + (job.company || ''));
 
-    // 1. 回搜索页，点开卡片读取该岗位完整JD
-    const tab = await ensureTab(searchUrl);
+    // 每个岗位开独立 tab，避免交叉污染
+    let tab = await chrome.tabs.create({ url: searchUrl });
+    await waitTabComplete(tab.id);
+    await sleep(2000);
+
     await ensureInjected(tab.id, 'src/content-search.js');
     log('  读取岗位JD...');
     const jdr = await sendToTab(tab.id, { type: 'OPEN_JD', job: job });
-    const jd = (jdr && jdr.jd) || '';
+    if (!jdr || !jdr.success) { recordFail(job, (jdr && jdr.error) || 'JD读取失败'); log('  JD读取失败：' + (jdr && jdr.error), 'error'); chrome.tabs.remove(tab.id).catch(() => {}); progress(k + 1, ids.length, '投递'); continue; }
+    const jd = jdr.jd || '';
 
-    // 2. 用【完整JD + 简历】现场生成这个岗位专属的招呼语
     log('  AI生成专属招呼语...');
     let greeting = '';
     try { greeting = await genGreetingFromJD(cfg, job, jd); } catch (e) { log('  生成失败：' + e.message, 'error'); }
-    if (!greeting) { recordFail(job, '招呼语生成失败'); log('  招呼语为空，跳过', 'warn'); progress(k + 1, ids.length, '投递'); continue; }
+    if (!greeting) { recordFail(job, '招呼语生成失败'); chrome.tabs.remove(tab.id).catch(() => {}); progress(k + 1, ids.length, '投递'); continue; }
 
-    // 3. 点立即沟通 → 继续沟通（跳聊天页）
     log('  建立联系（立即沟通 → 继续沟通）...');
-    await sendToTab(tab.id, { type: 'GO_CHAT', job: job });
+    const goR = await sendToTab(tab.id, { type: 'GO_CHAT', job: job });
+    if (!goR || !goR.success) { recordFail(job, (goR && goR.error) || '建联失败'); chrome.tabs.remove(tab.id).catch(() => {}); progress(k + 1, ids.length, '投递'); continue; }
     await waitTabComplete(tab.id); await sleep(2500);
 
-    // 4. 聊天页当前打开的即该岗位会话，先发图片再发招呼语（无需匹配）
     const u = await curUrl(tab.id);
-    if (u.indexOf('/web/geek/chat') < 0) { recordFail(job, '未跳转聊天页'); log('  未进入聊天页，跳过', 'error'); progress(k + 1, ids.length, '投递'); continue; }
+    if (u.indexOf('/web/geek/chat') < 0) { recordFail(job, '未跳转聊天页'); chrome.tabs.remove(tab.id).catch(() => {}); progress(k + 1, ids.length, '投递'); continue; }
     await ensureInjected(tab.id, 'src/content-chat.js');
     log('  发简历图片 + 招呼语...');
     const r = await sendToTab(tab.id, { type: 'SEND_ACTIVE', image: cfg.resumeImage || '', greeting: greeting });
     if (r && r.success) { recordOk(job); state.processed[job.id] = 1; await chrome.storage.local.set({ processed: state.processed }); log('  ✓ 投递成功', 'success'); }
     else { recordFail(job, (r && r.error) || '发送失败'); log('  失败：' + (r && r.error), 'error'); }
+
+    chrome.tabs.remove(tab.id).catch(() => {});
     progress(k + 1, ids.length, '投递');
     await rand(2500, 4500);
   }
