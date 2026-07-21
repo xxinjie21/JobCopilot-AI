@@ -260,7 +260,8 @@ async function runCollect() {
   const count = parseInt(cfg.count) || 20;
 
   log('收集岗位中（目标 ' + count + ' 个）...');
-  await ensureInjected(tab.id, 'src/content-search.js');
+  const injOk = await ensureInjected(tab.id, 'src/content-search.js');
+  if (!injOk) { log('content script 注入失败，无法收集', 'error'); state.phase = 'idle'; pushPhase(); return; }
   const r = await sendToTab(tab.id, { type: 'SCRAPE', count: count });
   if (!r || !r.success) { log('收集失败：' + (r && r.error), 'error'); state.phase = 'idle'; pushPhase(); return; }
   state.jobs = r.jobs || [];
@@ -337,7 +338,8 @@ async function runDeliver(jobIds) {
     await waitTabComplete(tab.id);
     await sleep(2000);
 
-    await ensureInjected(tab.id, 'src/content-search.js');
+    const inj1 = await ensureInjected(tab.id, 'src/content-search.js');
+    if (!inj1) { recordFail(job, 'content-search 注入失败'); chrome.tabs.remove(tab.id).catch(() => {}); continue; }
     log('  读取岗位JD...');
     const jdr = await sendToTab(tab.id, { type: 'OPEN_JD', job: job });
     if (!jdr || !jdr.success) { recordFail(job, (jdr && jdr.error) || 'JD读取失败'); log('  JD读取失败：' + (jdr && jdr.error), 'error'); chrome.tabs.remove(tab.id).catch(() => {}); progress(k + 1, ids.length, '投递'); continue; }
@@ -356,7 +358,8 @@ async function runDeliver(jobIds) {
 
     const u = await curUrl(tab.id);
     if (u.indexOf('/web/geek/chat') < 0) { recordFail(job, '未跳转聊天页'); chrome.tabs.remove(tab.id).catch(() => {}); continue; }
-    await ensureInjected(tab.id, 'src/content-chat.js');
+    const inj2 = await ensureInjected(tab.id, 'src/content-chat.js');
+    if (!inj2) { recordFail(job, 'content-chat 注入失败'); chrome.tabs.remove(tab.id).catch(() => {}); continue; }
     log('  发简历图片 + 招呼语...');
     const r = await sendToTab(tab.id, { type: 'SEND_ACTIVE', image: cfg.resumeImage || '', greeting: greeting });
     if (r && r.success) { recordOk(job); state.processed[job.id] = 1; await chrome.storage.local.set({ processed: state.processed }); log('  ✓ 投递成功', 'success'); }
