@@ -2,18 +2,16 @@
 importScripts('/src/selectors.js'); // 让 SW 也能用 CITY_MAP（否则城市永远是全国）
 const DS_ENDPOINT = 'https://api.deepseek.com/v1/chat/completions';
 const DS_MODEL = 'deepseek-chat';
-
-const RESUME_TEXT = ''; // 不内置任何个人简历，由用户在设置页"简历文字"填写
+const FETCH_TIMEOUT = 60000;
 
 let state = {
   phase: 'idle', paused: false, aborted: false,
-  jobs: [], screened: [], greetings: {}, results: [], processed: {}
+  jobs: [], screened: [], results: [], processed: {}
 };
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
 });
-try { chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {}); } catch (e) {}
 
 // ── 小工具 ──
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -25,7 +23,7 @@ async function waitIfPaused() { while (state.paused && !state.aborted) await sle
 function getCfg() { return chrome.storage.local.get(['dsKey', 'resumeText', 'resumeImage', 'city', 'keyword', 'count', 'minSalary', 'blacklist']); }
 function resumeFull(cfg) { return (cfg.resumeText || '').trim(); }
 function jobInfo(j) { return '岗位：' + (j.name || '') + '\n技能标签：' + ((j.tags || []).join('、')) + '\n薪资：' + (j.salary || '') + '\n公司：' + (j.company || ''); }
-function findJob(id) { for (var i = 0; i < state.jobs.length; i++) if (state.jobs[i].id === id) return state.jobs[i]; return null; }
+function findJob(id) { for (let i = 0; i < state.jobs.length; i++) if (state.jobs[i].id === id) return state.jobs[i]; return null; }
 
 // ── 规则过滤：最低薪资 + 黑名单（带否定语境识别）──
 function parseMinSalaryK(salaryText) {
@@ -126,14 +124,19 @@ function applyRuleFilter(cfg, jobs) {
 async function callDS(messages, maxTokens) {
   const cfg = await getCfg();
   if (!cfg.dsKey) throw new Error('未配置DeepSeek API Key');
-  const resp = await fetch(DS_ENDPOINT, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + cfg.dsKey },
-    body: JSON.stringify({ model: DS_MODEL, messages: messages, max_tokens: maxTokens || 500, temperature: 0.5 })
-  });
-  if (!resp.ok) { const t = await resp.text().catch(() => ''); throw new Error('DeepSeek ' + resp.status + ': ' + t.slice(0, 120)); }
-  const data = await resp.json();
-  return (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || '';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT);
+  try {
+    const resp = await fetch(DS_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + cfg.dsKey },
+      body: JSON.stringify({ model: DS_MODEL, messages: messages, max_tokens: maxTokens || 500, temperature: 0.5 }),
+      signal: controller.signal
+    });
+    if (!resp.ok) { const t = await resp.text().catch(() => ''); throw new Error('DeepSeek ' + resp.status + ': ' + t.slice(0, 120)); }
+    const data = await resp.json();
+    return (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || '';
+  } finally { clearTimeout(timer); }
 }
 
 // 筛选：只判断是否值得投（用岗位标签快速判断，不生成招呼语）
@@ -158,7 +161,16 @@ async function genGreetingFromJD(cfg, job, jd) {
 
 // ── tab 注入 + 发消息 ──
 async function ensureInjected(tabId, file) {
-  try { await chrome.scripting.executeScript({ target: { tabId: tabId }, files: ['src/selectors.js', file] }); } catch (e) {}
+  for (let i = 0; i < 3; i++) {
+    try {
+      await chrome.scripting.executeScript({ target: { tabId: tabId }, files: ['src/selectors.js', file] });
+      return true;
+    } catch (e) {
+      if (i < 2) await sleep(500);
+      else log('注入 ' + file + ' 失败（重试' + (i + 1) + '次）：' + e.message, 'warn');
+    }
+  }
+  return false;
 }
 function sendToTab(tabId, msg) {
   return new Promise((resolve) => {
@@ -170,9 +182,14 @@ function sendToTab(tabId, msg) {
 }
 function waitTabComplete(tabId) {
   return new Promise((resolve) => {
-    function lis(id, info) { if (id === tabId && info.status === 'complete') { chrome.tabs.onUpdated.removeListener(lis); setTimeout(resolve, 1200); } }
+    let done = false;
+    function lis(id, info) {
+      if (!done && id === tabId && info.status === 'complete') { done = true; chrome.tabs.onUpdated.removeListener(lis); setTimeout(resolve, 1200); }
+    }
     chrome.tabs.onUpdated.addListener(lis);
-    chrome.tabs.get(tabId, (t) => { if (t && t.status === 'complete') { chrome.tabs.onUpdated.removeListener(lis); setTimeout(resolve, 1200); } });
+    chrome.tabs.get(tabId, (t) => {
+      if (!done && t && t.status === 'complete') { done = true; chrome.tabs.onUpdated.removeListener(lis); setTimeout(resolve, 1200); }
+    });
   });
 }
 function normalizeCityName(name) {
@@ -263,7 +280,7 @@ async function runCollect() {
     return;
   }
 
-  // 筛选（并发3）
+  // 筛选（并发3，带超时）
   state.phase = 'screening'; pushPhase();
   log('AI 筛选中（DeepSeek）...');
   let done = 0; const total = ruleResult.passed.length;
@@ -272,21 +289,27 @@ async function runCollect() {
   for (let i = 0; i < ruleResult.passed.length; i += CONC) {
     if (state.aborted) break; await waitIfPaused();
     const batch = ruleResult.passed.slice(i, i + CONC);
-    await Promise.all(batch.map(async (job) => {
+    const results = await Promise.allSettled(batch.map(async (job) => {
+      const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('筛选超时')), 45000));
       let res;
-      try { res = await screenJob(cfg, job); }
+      try { res = await Promise.race([screenJob(cfg, job), timeout]); }
       catch (e) { res = { match: false, reason: '筛选异常:' + e.message }; }
       state.screened.push(Object.assign({}, job, { match: res.match, reason: res.reason }));
       done++; progress(done, total, '筛选');
     }));
+    for (let ri = 0; ri < results.length; ri++) {
+      if (results[ri].status === 'rejected' && batch[ri]) {
+        state.screened.push(Object.assign({}, batch[ri], { match: false, reason: '筛选异常:' + results[ri].reason }));
+        done++; progress(done, total, '筛选');
+      }
+    }
   }
   const screenedById = {};
   state.screened.forEach(j => { screenedById[j.id] = j; });
   state.screened = state.jobs.map(j => screenedById[j.id] || Object.assign({}, j, { match: false, reason: '未完成筛选' }));
   const matched = state.screened.filter(j => j.match).length;
   log('筛选完成：匹配 ' + matched + ' / ' + state.jobs.length, 'success');
-  // 存盘：SW 可能在审核期间被浏览器回收，投递时需从存储读回
-  await chrome.storage.local.set({ sw_jobs: state.jobs, sw_greetings: state.greetings, sw_screened: state.screened });
+  await chrome.storage.local.set({ sw_jobs: state.jobs, sw_screened: state.screened });
   state.phase = 'review'; pushPhase();
   chrome.runtime.sendMessage({ type: 'SCREENED', screened: state.screened }).catch(() => {});
 }
@@ -295,7 +318,7 @@ async function runCollect() {
 async function runDeliver(jobIds) {
   state.aborted = false; state.paused = false; state.results = [];
   state.phase = 'delivering'; pushPhase();
-  if (!state.jobs.length) { const d = await chrome.storage.local.get(['sw_jobs', 'sw_greetings']); state.jobs = d.sw_jobs || []; state.greetings = d.sw_greetings || {}; }
+  if (!state.jobs.length) { const d = await chrome.storage.local.get('sw_jobs'); state.jobs = d.sw_jobs || []; }
   const cfg = await getCfg();
   if (!cfg.resumeImage) log('未上传简历图片，将只发招呼语', 'warn');
 
@@ -320,18 +343,19 @@ async function runDeliver(jobIds) {
     if (!jdr || !jdr.success) { recordFail(job, (jdr && jdr.error) || 'JD读取失败'); log('  JD读取失败：' + (jdr && jdr.error), 'error'); chrome.tabs.remove(tab.id).catch(() => {}); progress(k + 1, ids.length, '投递'); continue; }
     const jd = jdr.jd || '';
 
+    progress(k + 1, ids.length, '投递 [' + job.name + ']');
     log('  AI生成专属招呼语...');
     let greeting = '';
     try { greeting = await genGreetingFromJD(cfg, job, jd); } catch (e) { log('  生成失败：' + e.message, 'error'); }
-    if (!greeting) { recordFail(job, '招呼语生成失败'); chrome.tabs.remove(tab.id).catch(() => {}); progress(k + 1, ids.length, '投递'); continue; }
+    if (!greeting) { recordFail(job, '招呼语生成失败'); chrome.tabs.remove(tab.id).catch(() => {}); continue; }
 
     log('  建立联系（立即沟通 → 继续沟通）...');
     const goR = await sendToTab(tab.id, { type: 'GO_CHAT', job: job });
-    if (!goR || !goR.success) { recordFail(job, (goR && goR.error) || '建联失败'); chrome.tabs.remove(tab.id).catch(() => {}); progress(k + 1, ids.length, '投递'); continue; }
+    if (!goR || !goR.success) { recordFail(job, (goR && goR.error) || '建联失败'); chrome.tabs.remove(tab.id).catch(() => {}); continue; }
     await waitTabComplete(tab.id); await sleep(2500);
 
     const u = await curUrl(tab.id);
-    if (u.indexOf('/web/geek/chat') < 0) { recordFail(job, '未跳转聊天页'); chrome.tabs.remove(tab.id).catch(() => {}); progress(k + 1, ids.length, '投递'); continue; }
+    if (u.indexOf('/web/geek/chat') < 0) { recordFail(job, '未跳转聊天页'); chrome.tabs.remove(tab.id).catch(() => {}); continue; }
     await ensureInjected(tab.id, 'src/content-chat.js');
     log('  发简历图片 + 招呼语...');
     const r = await sendToTab(tab.id, { type: 'SEND_ACTIVE', image: cfg.resumeImage || '', greeting: greeting });
@@ -339,7 +363,6 @@ async function runDeliver(jobIds) {
     else { recordFail(job, (r && r.error) || '发送失败'); log('  失败：' + (r && r.error), 'error'); }
 
     chrome.tabs.remove(tab.id).catch(() => {});
-    progress(k + 1, ids.length, '投递');
     await rand(2500, 4500);
   }
   finishDeliver();
@@ -361,7 +384,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'PAUSE') { state.paused = true; log('已暂停', 'warn'); sendResponse({ ok: true }); return; }
   if (msg.type === 'RESUME') { state.paused = false; log('继续', 'info'); sendResponse({ ok: true }); return; }
   if (msg.type === 'STOP') { state.aborted = true; state.paused = false; log('已停止', 'warn'); state.phase = 'idle'; pushPhase(); sendResponse({ ok: true }); return; }
-  if (msg.type === 'RESET') { state.processed = {}; chrome.storage.local.set({ processed: {} }); state.jobs = []; state.screened = []; state.greetings = {}; state.results = []; state.phase = 'idle'; pushPhase(); log('已重置（清空已投记录）', 'warn'); sendResponse({ ok: true }); return; }
+  if (msg.type === 'RESET') { state.processed = {}; chrome.storage.local.set({ processed: {} }); state.jobs = []; state.screened = []; state.results = []; state.phase = 'idle'; pushPhase(); log('已重置（清空已投记录）', 'warn'); sendResponse({ ok: true }); return; }
   if (msg.type === 'GET_STATE') { sendResponse({ phase: state.phase, screened: state.screened }); return; }
 });
 
