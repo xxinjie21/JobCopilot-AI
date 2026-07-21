@@ -37,7 +37,8 @@
       let added = 0;
       for (const c of cards) {
         const j = parseCard(c);
-        if (j.id && !seen[j.id]) { seen[j.id] = 1; jobs.push(j); added++; if (jobs.length >= count) break; }
+        const key = j.id + '|' + j.link;
+        if (key && !seen[key]) { seen[key] = 1; jobs.push(j); added++; if (jobs.length >= count) break; }
       }
       if (added === 0) stall++; else stall = 0;
       if (jobs.length >= count) break;

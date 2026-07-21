@@ -21,7 +21,19 @@ function showImg(dataUrl) { $('imgPrev').innerHTML = '<img src="' + dataUrl + '"
 $('resumeImg').addEventListener('change', (e) => {
   const file = e.target.files[0]; if (!file) return;
   const reader = new FileReader();
-  reader.onload = (ev) => { showImg(ev.target.result); chrome.storage.local.set({ resumeImage: ev.target.result }); };
+  reader.onload = (ev) => {
+    const img = new Image();
+    img.onload = () => {
+      const MAX_W = 800, MAX_H = 1200, QUALITY = 0.7;
+      let w = img.naturalWidth, h = img.naturalHeight;
+      if (w > MAX_W || h > MAX_H) { const r = Math.min(MAX_W / w, MAX_H / h); w *= r; h *= r; }
+      const c = document.createElement('canvas'); c.width = w; c.height = h;
+      const ctx = c.getContext('2d'); ctx.drawImage(img, 0, 0, w, h);
+      const compressed = c.toDataURL('image/jpeg', QUALITY);
+      showImg(compressed); chrome.storage.local.set({ resumeImage: compressed });
+    };
+    img.src = ev.target.result;
+  };
   reader.readAsDataURL(file);
 });
 
@@ -107,10 +119,9 @@ chrome.runtime.onMessage.addListener((msg) => {
   if (msg.type === 'PHASE') {
     const map = { idle: '未开始', collecting: '收集中', screening: 'AI筛选中', review: '待审核', delivering: '投递中', done: '已完成' };
     $('phaseText').textContent = map[msg.phase] || msg.phase;
-    if (msg.phase === 'review' || msg.phase === 'done' || msg.phase === 'idle') setRunning(false);
+    if (msg.phase === 'review' || msg.phase === 'done' || msg.phase === 'idle') { setRunning(false); $('progText').textContent = ''; }
   }
   if (msg.type === 'SCREENED') renderReview(msg.screened);
-  if (msg.type === 'DONE') { setRunning(false); $('progText').textContent = ''; }
 });
 
 function addLog(text, level) {
