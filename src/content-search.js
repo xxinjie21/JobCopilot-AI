@@ -90,9 +90,13 @@
   async function openJD(job) {
     const card = findCardByJob(job);
     if (!card) return { success: false, error: '未找到岗位卡片' };
-    // 先关掉可能已打开的详情面板，再点卡片确保刷新
-    document.querySelector('.job-detail-box [class*="close"], .detail-box-close')?.click();
-    await sleep(300);
+    // 先关掉可能已打开的详情面板：点页面空白区域关闭
+    const detailPanel = document.querySelector('.job-detail-box, [class*="job-detail"], .detail-content');
+    if (detailPanel) {
+      document.body.click();
+      await sleep(400);
+    }
+    await sleep(200);
     card.scrollIntoView({ block: 'center' });
     await sleep(400);
     card.click();
