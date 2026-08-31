@@ -9,7 +9,7 @@
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Edge%20%7C%20Chrome-brightgreen.svg)
 ![Manifest](https://img.shields.io/badge/Manifest-V3-orange.svg)
-![AI](https://img.shields.io/badge/AI-DeepSeek-purple.svg)
+![AI](https://img.shields.io/badge/AI-多模型-purple.svg)
 
 [功能特性](#-功能特性) · [快速开始](#-快速开始) · [工作流程](#-工作流程) · [免责声明](#️-免责声明)
 
@@ -30,7 +30,7 @@
 ## ✨ 功能特性
 
 - 🔍 **自动搜索收集**：按关键词、城市、行业、公司规模自动抓取岗位，数量自定义
-- 🤖 **AI 智能筛选**：DeepSeek 结合你的简历，自动剔除不匹配/超纲岗位，只投够得着的
+- 🤖 **AI 智能筛选**：大模型结合你的简历，自动剔除不匹配/超纲岗位，只投够得着的
 - ✍️ **千岗千面招呼语**：每个岗位单独生成「熟悉 XXX、做过 XXX」格式招呼语，精准对口
 - ✅ **审核确认机制**：投递前列出匹配岗位（含筛选理由），你勾选确认，绝不盲投
 - 📎 **自动发送简历**：先发简历图片，再发招呼语，一个岗位完整闭环再投下一个
@@ -50,7 +50,7 @@
 
 ### 1. 下载
 ```bash
-git clone https://github.com/huluobo2237-pixel/boss-auto-apply.git
+git clone https://github.com/xxinjie21/JobCopilot-AI.git
 ```
 或直接 `Code → Download ZIP` 解压。
 
@@ -63,7 +63,8 @@ git clone https://github.com/huluobo2237-pixel/boss-auto-apply.git
 ### 3. 配置
 | 配置项 | 说明 |
 |--------|------|
-| DeepSeek API Key | 用于 AI 筛选和生成招呼语，[官网申请](https://platform.deepseek.com/) |
+| AI 服务商 | 支持 DeepSeek / Kimi / 通义千问 / 智谱 GLM，或自定义 OpenAI 兼容接口 |
+| AI API Key | 对应服务商的 API Key（[DeepSeek 官网申请](https://platform.deepseek.com/)） |
 | 简历图片 | 投递时发给 HR 的简历截图 |
 | 简历文字 | 用于让 AI 生成更精准的招呼语 |
 | 关键词 / 城市 | 岗位搜索条件 |
@@ -87,14 +88,14 @@ git clone https://github.com/huluobo2237-pixel/boss-auto-apply.git
 ## 🛠️ 技术栈
 
 - **浏览器扩展**：Manifest V3，原生 JavaScript，无框架
-- **AI 模型**：DeepSeek（`deepseek-chat`）做岗位筛选与招呼语生成
+- **AI 模型**：OpenAI 兼容接口，内置 DeepSeek / Kimi / 通义千问 / 智谱 GLM 预设，支持自定义
 - **架构**：Service Worker 编排 + Content Scripts 操作页面 + 侧边栏 UI
 
 ## 📁 项目结构
 
 ```
 src/
-├── background.js      # 核心编排：收集→筛选→投递 + DeepSeek 调用
+├── background.js      # 核心编排：收集→筛选→投递 + 多服务商 AI 调用
 ├── content-search.js  # 搜索页：抓取岗位 + 建立联系
 ├── content-chat.js    # 聊天页：发送简历图片 + 招呼语
 ├── selectors.js       # DOM 选择器与城市编码

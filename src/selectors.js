@@ -1,25 +1,26 @@
-// BOSS 直聘选择器（借鉴即投实测验证版）
-const SELECTORS = {
+// BOSS 直聘选择器（var 声明：重复注入不报错；每个元素带备选链，抗改版）
+// 注意：jobCard/jobName/jobSalary/tagList/company/immediateChatBtn 均为逗号分隔的备选列表
+var SELECTORS = {
   jobs: {
-    jobCard: 'li.job-card-box',
-    jobName: '.job-name',
-    jobSalary: '.job-salary',
-    tagList: '.tag-list li',
-    company: '.company-name, .boss-info .company-name, [class*="company-name"]',
-    immediateChatBtn: 'a.op-btn-chat'
+    jobCard: 'li.job-card-box, li[class*="job-card"], .job-card-wrapper, li.job-card-left, ul.job-list-box li, .search-job-result li',
+    jobName: '.job-name, [class*="job-name"], .job-title',
+    jobSalary: '.job-salary, [class*="job-salary"], [class*="salary"]',
+    tagList: '.tag-list li, [class*="tag-list"] li, .job-card-footer .tag-list li',
+    company: '.company-name a, .company-name, .boss-info .company-name, [class*="company-name"], .company-info a',
+    immediateChatBtn: 'a.op-btn-chat, button.op-btn-chat, [class*="op-btn-chat"]'
   },
   chat: {
-    userList: '.user-list-content li',
+    userList: '.user-list-content li, [class*="user-list"] li, .chat-user-list li',
     userName: '.geek-name, .name-text, [class*="name"]',
     userCompany: '.title-box .name-box, [class*="company"]',
     chatInput: 'div#chat-input.chat-input',
     btnSend: 'button.btn-send',
     imageUpload: '.btn-sendimg input[type=file]',
-    messageSent: '.item-myself'
+    messageSent: '.item-myself, [class*="item-myself"]'
   }
 };
 
-const CITY_MAP = {
+var CITY_MAP = {
   '全国':'100010000',
   '北京':'101010100','上海':'101020100','天津':'101030100','重庆':'101040100',
   '石家庄':'101090100','唐山':'101090500','秦皇岛':'101091100','邯郸':'101091000','邢台':'101090900','保定':'101090200','张家口':'101090300','承德':'101090400','沧州':'101090700','廊坊':'101090600','衡水':'101090800',

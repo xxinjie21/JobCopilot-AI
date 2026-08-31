@@ -12,8 +12,25 @@
   <section class="card">
     <div class="card-h" data-toggle="cfgBody"><span>① 配置</span><span class="chev">▾</span></div>
     <div class="card-b" id="cfgBody">
-      <label>DeepSeek API Key</label>
-      <input type="password" id="dsKey" placeholder="sk- 开头">
+      <label>AI 服务商</label>
+      <select id="aiProvider">
+        <option value="deepseek">DeepSeek</option>
+        <option value="kimi">Kimi（月之暗面）</option>
+        <option value="qwen">通义千问</option>
+        <option value="glm">智谱 GLM</option>
+        <option value="custom">自定义（OpenAI 兼容）</option>
+      </select>
+
+      <label>AI API Key</label>
+      <input type="password" id="aiKey" placeholder="sk- 开头">
+
+      <div id="customAiRow" style="display:none">
+        <label>接口地址（完整 chat/completions URL）</label>
+        <input type="text" id="aiBaseUrl" placeholder="https://xxx/v1/chat/completions">
+        <label>模型名称</label>
+        <input type="text" id="aiModel" placeholder="如：gpt-4o-mini">
+        <div class="hint">自定义服务商需支持 OpenAI 兼容格式，首次保存时会请求访问该域名的权限。</div>
+      </div>
 
       <label>简历图片（投递时发给HR）</label>
       <input type="file" id="resumeImg" accept="image/*">

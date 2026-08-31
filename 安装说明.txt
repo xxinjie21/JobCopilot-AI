@@ -1,4 +1,4 @@
-JobCopilot · AI求职智能体 v1.0.0
+JobCopilot · AI求职智能体 v2.0.0
 
 安装方法：
 1. 解压这个 ZIP 文件。
@@ -7,9 +7,9 @@ JobCopilot · AI求职智能体 v1.0.0
 3. 开启"开发者模式"。
 4. 点击"加载解压缩的扩展"。
 5. 选择解压后的"JobCopilot · AI"文件夹。
-6. 打开扩展侧边栏，填写你自己的 DeepSeek API Key、简历和筛选条件。
+6. 打开扩展侧边栏，选择 AI 服务商（DeepSeek / Kimi / 通义千问 / 智谱 GLM，或自定义 OpenAI 兼容接口），填写对应的 API Key、简历和筛选条件。
 
 注意：
-- 请不要使用别人的 DeepSeek API Key。
+- 请不要使用别人的 AI API Key。
 - 本工具会自动操作 BOSS 直聘页面，正式投递前请认真审核岗位。
 - 支持最低薪资过滤和岗位黑名单，可识别"不含销售性质"等否定语境。

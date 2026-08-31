@@ -39,46 +39,35 @@
   }
 
   function dataURLtoFile(dataUrl, name) {
-    const parts = dataUrl.split(',');
-    const mime = parts[0].match(/:(.*?);/)[1];
-    const bin = atob(parts[1]);
-    const arr = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-    return new File([arr], name || 'resume.png', { type: mime });
-  }
-
-  async function openConversation(company, hrName, position) {
-    await waitVisible([SELECTORS.chat.userList], 8000);
-    const items = Array.from(document.querySelectorAll(SELECTORS.chat.userList));
-    if (!items.length) return { ok: false, err: '会话列表为空' };
-    let target = null;
-    const ck = (company || '').replace(/\s/g, '');
-    const hk = (hrName || '').replace(/\s/g, '');
-    const pk = (position || '').replace(/\s/g, '');
-    for (const li of items) {
-      const tx = (li.textContent || '').replace(/\s/g, '');
-      if (ck && tx.indexOf(ck) >= 0) { target = li; break; }
-      if (pk && tx.indexOf(pk) >= 0) { target = li; break; }
-      if (hk && tx.indexOf(hk) >= 0) { target = li; break; }
-    }
-    if (!target) target = items[0]; // 兜底：最新一条（刚建联的通常在顶部）
-    target.click();
-    await sleep(1600);
-    return { ok: true };
+    try {
+      const parts = String(dataUrl || '').split(',');
+      if (parts.length < 2) return null;
+      const mimeM = parts[0].match(/:(.*?);/);
+      if (!mimeM || !mimeM[1]) return null;
+      const bin = atob(parts[1]);
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      return new File([arr], name || 'resume.png', { type: mimeM[1] });
+    } catch (e) { return null; }
   }
 
   async function sendImage(image) {
-    if (!image) return true;
+    if (!image) return { ok: true, skipped: true };
     const input = findVisible(IMG_SELS) || document.querySelector('input[type=file]');
-    if (!input) return false;
+    if (!input) return { ok: false, err: '页面没有文件上传入口' };
     const file = dataURLtoFile(image, 'resume.png');
+    if (!file) return { ok: false, err: '简历图片数据无效，请重新上传' };
     const dt = new DataTransfer();
     dt.items.add(file);
-    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'files').set;
-    setter.call(input, dt.files);
-    input.dispatchEvent(new Event('change', { bubbles: true }));
+    try {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'files').set;
+      setter.call(input, dt.files);
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    } catch (e) { return { ok: false, err: '注入文件失败：' + e.message }; }
     await sleep(2500);
-    return true;
+    // 校验文件是否真正进入输入框
+    if (!input.files || !input.files.length) return { ok: false, err: '文件未被页面接收' };
+    return { ok: true };
   }
 
   function inputText(el) { return (el.isContentEditable || el.getAttribute('contenteditable') === 'true') ? (el.textContent || '') : (el.value || ''); }
@@ -124,14 +113,36 @@
     return { ok: false, err: '发送未确认（输入框未清空、未见新气泡）' };
   }
 
+  // 打开会话：按 公司 / 岗位 / HR名 依次匹配会话列表，找不到就取最新一条
+  async function openConversation(company, hrName, position) {
+    await waitVisible([SELECTORS.chat.userList], 8000);
+    const items = Array.from(document.querySelectorAll(SELECTORS.chat.userList));
+    if (!items.length) return { ok: false, err: '会话列表为空' };
+    let target = null;
+    const ck = (company || '').replace(/\s/g, '');
+    const hk = (hrName || '').replace(/\s/g, '');
+    const pk = (position || '').replace(/\s/g, '');
+    for (const li of items) {
+      const tx = (li.textContent || '').replace(/\s/g, '');
+      if (ck && tx.indexOf(ck) >= 0) { target = li; break; }
+      if (pk && tx.indexOf(pk) >= 0) { target = li; break; }
+      if (hk && tx.indexOf(hk) >= 0) { target = li; break; }
+    }
+    if (!target) target = items[0]; // 兜底：最新一条（刚建联的通常在顶部）
+    target.click();
+    await sleep(1600);
+    return { ok: true };
+  }
+
+  // 完整发送：打开会话 → 先发图片 → 再发招呼语
   async function doSend(msg) {
     const oc = await openConversation(msg.company, msg.hrName, msg.position);
     if (!oc.ok) return { success: false, error: oc.err };
-    const imgOk = await sendImage(msg.image);
+    const imgRes = await sendImage(msg.image);
     await sleep(800);
     const tr = await sendText(msg.greeting);
     if (!tr.ok) return { success: false, error: tr.err };
-    return { success: true, imageOk: imgOk };
+    return { success: true, imageOk: imgRes.ok, imgErr: imgRes.err || '' };
   }
 
   // 发给当前已打开的会话（点继续沟通后跳进来的就是目标岗位，无需匹配）
@@ -143,11 +154,11 @@
       input = await waitVisible(INPUT_SELS, 6000);
     }
     if (!input) return { success: false, error: '未找到输入框｜' + dumpInputs() };
-    const imgOk = await sendImage(image);
+    const imgRes = await sendImage(image);
     await sleep(800);
     const tr = await sendText(greeting);
     if (!tr.ok) return { success: false, error: tr.err };
-    return { success: true, imageOk: imgOk };
+    return { success: true, imageOk: imgRes.ok, imgErr: imgRes.err || '' };
   }
 
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {

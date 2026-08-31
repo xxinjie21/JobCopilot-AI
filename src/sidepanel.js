@@ -1,6 +1,6 @@
 // ===== 侧边栏交互 =====
 const $ = (id) => document.getElementById(id);
-const CFG_FIELDS = ['dsKey', 'resumeText', 'keyword', 'city', 'count', 'minSalary', 'blacklist'];
+const CFG_FIELDS = ['aiProvider', 'aiKey', 'aiBaseUrl', 'aiModel', 'resumeText', 'keyword', 'city', 'count', 'minSalary', 'blacklist'];
 
 // 折叠
 document.querySelectorAll('.card-h[data-toggle]').forEach(h => {
@@ -10,11 +10,36 @@ document.querySelectorAll('.card-h[data-toggle]').forEach(h => {
   });
 });
 
-// 载入配置
-chrome.storage.local.get(CFG_FIELDS.concat(['resumeImage']), (d) => {
+// 自定义服务商输入区显隐
+function updateCustomAi() {
+  $('customAiRow').style.display = $('aiProvider').value === 'custom' ? 'block' : 'none';
+}
+$('aiProvider').addEventListener('change', updateCustomAi);
+
+// 载入配置（兼容旧版：dsKey → aiKey）
+chrome.storage.local.get(CFG_FIELDS.concat(['resumeImage', 'dsKey']), (d) => {
   CFG_FIELDS.forEach(f => { if (d[f] !== undefined && $(f)) $(f).value = d[f]; });
+  if (!d.aiKey && d.dsKey) $('aiKey').value = d.dsKey;
+  if (!d.aiProvider) $('aiProvider').value = 'deepseek';
+  updateCustomAi();
   if (d.resumeImage) showImg(d.resumeImage);
 });
+
+// 自定义服务商域名：按需请求可选主机权限
+async function ensureAiPermission() {
+  if ($('aiProvider').value !== 'custom') return true;
+  const url = $('aiBaseUrl').value.trim();
+  if (!url) return true;
+  try {
+    const origin = new URL(url).origin + '/*';
+    const has = await chrome.permissions.contains({ origins: [origin] });
+    if (has) return true;
+    return await chrome.permissions.request({ origins: [origin] });
+  } catch (e) {
+    addLog('权限请求失败：' + e.message, 'error');
+    return false;
+  }
+}
 
 function showImg(dataUrl) { $('imgPrev').innerHTML = '<img src="' + dataUrl + '">'; }
 
@@ -37,7 +62,8 @@ $('resumeImg').addEventListener('change', (e) => {
   reader.readAsDataURL(file);
 });
 
-$('saveCfg').addEventListener('click', () => {
+$('saveCfg').addEventListener('click', async () => {
+  await ensureAiPermission();
   const obj = {};
   CFG_FIELDS.forEach(f => { obj[f] = $(f).value.trim ? $(f).value.trim() : $(f).value; });
   chrome.storage.local.set(obj, () => { const s = $('saved'); s.style.display = 'inline'; setTimeout(() => s.style.display = 'none', 1500); });
@@ -53,9 +79,12 @@ function saveCfgSync() {
 
 // 运行控制
 $('btnCollect').addEventListener('click', async () => {
-  await saveCfgSync();
-  if (!$('dsKey').value.trim()) return addLog('请先填 DeepSeek API Key', 'error');
+  if (!$('aiKey').value.trim()) return addLog('请先填 AI API Key', 'error');
   if (!$('keyword').value.trim()) return addLog('请先填岗位关键词', 'error');
+  if ($('aiProvider').value === 'custom' && !$('aiBaseUrl').value.trim()) return addLog('自定义服务商需填写接口地址', 'error');
+  const permOk = await ensureAiPermission();
+  if (!permOk) addLog('未授予接口域名访问权限，AI 调用可能失败，可在扩展详情页手动允许', 'warn');
+  await saveCfgSync();
   $('reviewCard').style.display = 'none';
   setRunning(true);
   chrome.runtime.sendMessage({ type: 'START_COLLECT' });
@@ -122,6 +151,18 @@ chrome.runtime.onMessage.addListener((msg) => {
     if (msg.phase === 'review' || msg.phase === 'done' || msg.phase === 'idle') { setRunning(false); $('progText').textContent = ''; }
   }
   if (msg.type === 'SCREENED') renderReview(msg.screened);
+});
+
+// 打开/重开侧边栏时向后台要当前状态（SW 重启后由后台从 storage 惰性恢复）
+chrome.runtime.sendMessage({ type: 'GET_STATE' }, (st) => {
+  if (chrome.runtime.lastError) { chrome.runtime.lastError; return; }
+  if (!st) return;
+  if (st.phase && st.phase !== 'idle') {
+    const map = { collecting: '收集中', screening: 'AI筛选中', review: '待审核', delivering: '投递中', done: '已完成' };
+    $('phaseText').textContent = map[st.phase] || st.phase;
+    if (st.phase === 'collecting' || st.phase === 'screening' || st.phase === 'delivering') setRunning(true);
+  }
+  if (st.screened && st.screened.length) renderReview(st.screened);
 });
 
 function addLog(text, level) {

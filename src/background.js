@@ -1,7 +1,14 @@
-// ===== BOSS自动投递 Service Worker：编排 收集→筛选→审核→投递 + DeepSeek =====
+// ===== BOSS自动投递 Service Worker：编排 收集→筛选→审核→投递 + 多服务商 AI =====
 importScripts('/src/selectors.js'); // 让 SW 也能用 CITY_MAP（否则城市永远是全国）
-const DS_ENDPOINT = 'https://api.deepseek.com/v1/chat/completions';
-const DS_MODEL = 'deepseek-chat';
+
+// AI 服务商预设（均为 OpenAI 兼容接口）；custom 使用用户填写的 aiBaseUrl/aiModel
+const AI_PRESETS = {
+  deepseek: { name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1/chat/completions', model: 'deepseek-chat' },
+  kimi:     { name: 'Kimi',     baseUrl: 'https://api.moonshot.cn/v1/chat/completions', model: 'moonshot-v1-8k' },
+  qwen:     { name: '通义千问',  baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions', model: 'qwen-plus' },
+  glm:      { name: '智谱GLM',  baseUrl: 'https://open.bigmodel.cn/api/paas/v4/chat/completions', model: 'glm-4-flash' },
+  custom:   { name: '自定义' }
+};
 const FETCH_TIMEOUT = 60000;
 
 let state = {
@@ -13,6 +20,14 @@ chrome.runtime.onInstalled.addListener(() => {
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
 });
 
+// 一次性迁移：旧版 dsKey → aiKey，并补默认服务商
+chrome.storage.local.get(['dsKey', 'aiKey', 'aiProvider']).then(d => {
+  const patch = {};
+  if (!d.aiKey && d.dsKey) patch.aiKey = d.dsKey;
+  if (!d.aiProvider) patch.aiProvider = 'deepseek';
+  if (Object.keys(patch).length) chrome.storage.local.set(patch);
+});
+
 // ── 小工具 ──
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const rand = (a, b) => sleep(a + Math.random() * (b - a));
@@ -20,7 +35,8 @@ function log(text, level) { chrome.runtime.sendMessage({ type: 'LOG', text: text
 function pushPhase() { chrome.runtime.sendMessage({ type: 'PHASE', phase: state.phase }).catch(() => {}); }
 function progress(cur, total, label) { chrome.runtime.sendMessage({ type: 'PROGRESS', cur: cur, total: total, label: label || '' }).catch(() => {}); }
 async function waitIfPaused() { while (state.paused && !state.aborted) await sleep(400); }
-function getCfg() { return chrome.storage.local.get(['dsKey', 'resumeText', 'resumeImage', 'city', 'keyword', 'count', 'minSalary', 'blacklist']); }
+function getCfg() { return chrome.storage.local.get(['aiProvider', 'aiKey', 'aiBaseUrl', 'aiModel', 'resumeText', 'resumeImage', 'city', 'keyword', 'count', 'minSalary', 'blacklist']); }
+function aiProviderName(cfg) { const p = AI_PRESETS[cfg.aiProvider]; return p ? p.name : 'AI'; }
 function resumeFull(cfg) { return (cfg.resumeText || '').trim(); }
 function jobInfo(j) { return '岗位：' + (j.name || '') + '\n技能标签：' + ((j.tags || []).join('、')) + '\n薪资：' + (j.salary || '') + '\n公司：' + (j.company || ''); }
 function findJob(id) { for (let i = 0; i < state.jobs.length; i++) if (state.jobs[i].id === id) return state.jobs[i]; return null; }
@@ -29,8 +45,16 @@ function findJob(id) { for (let i = 0; i < state.jobs.length; i++) if (state.job
 function parseMinSalaryK(salaryText) {
   const text = String(salaryText || '').replace(/\s/g, '').toLowerCase();
   if (!text || /面议/.test(text)) return null;
-  const m = text.match(/(\d+(?:\.\d+)?)(?:-\d+(?:\.\d+)?)?k/);
-  if (m) return parseFloat(m[1]);
+  // 8-16K / 15-25K·13薪
+  const k = text.match(/(\d+(?:\.\d+)?)(?:-\d+(?:\.\d+)?)?k/);
+  if (k) return parseFloat(k[1]);
+  // 2-3万/月
+  const wanMonth = text.match(/(\d+(?:\.\d+)?)(?:-\d+(?:\.\d+)?)?万\/月/);
+  if (wanMonth) return Math.round(parseFloat(wanMonth[1]) * 10 * 10) / 10;
+  // 15-25万/年（折算到月）
+  const wanYear = text.match(/(\d+(?:\.\d+)?)(?:-\d+(?:\.\d+)?)?万\/年/);
+  if (wanYear) return Math.round(parseFloat(wanYear[1]) * 10 / 12 * 10) / 10;
+  // 8000-12000元
   const yuan = text.match(/(\d{4,})(?:-\d{4,})?/);
   if (yuan) return Math.round((parseInt(yuan[1], 10) / 1000) * 10) / 10;
   return null;
@@ -120,20 +144,25 @@ function applyRuleFilter(cfg, jobs) {
   return { passed: passed, filtered: filtered };
 }
 
-// ── DeepSeek ──
-async function callDS(messages, maxTokens) {
+// ── AI 调用（OpenAI 兼容，按配置切换服务商）──
+async function callAI(messages, maxTokens) {
   const cfg = await getCfg();
-  if (!cfg.dsKey) throw new Error('未配置DeepSeek API Key');
+  if (!cfg.aiKey) throw new Error('未配置 AI API Key');
+  const preset = AI_PRESETS[cfg.aiProvider] || AI_PRESETS.deepseek;
+  const endpoint = (preset.baseUrl || (cfg.aiBaseUrl || '').trim()).trim();
+  const model = (preset.model || (cfg.aiModel || '').trim()).trim();
+  if (!endpoint || !/^https:\/\/.+/.test(endpoint)) throw new Error('AI 接口地址无效' + (cfg.aiProvider === 'custom' ? '（请在设置里填写完整的 chat/completions 地址）' : ''));
+  if (!model) throw new Error('未填写 AI 模型名称');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT);
   try {
-    const resp = await fetch(DS_ENDPOINT, {
+    const resp = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + cfg.dsKey },
-      body: JSON.stringify({ model: DS_MODEL, messages: messages, max_tokens: maxTokens || 500, temperature: 0.5 }),
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + cfg.aiKey },
+      body: JSON.stringify({ model: model, messages: messages, max_tokens: maxTokens || 500, temperature: 0.5 }),
       signal: controller.signal
     });
-    if (!resp.ok) { const t = await resp.text().catch(() => ''); throw new Error('DeepSeek ' + resp.status + ': ' + t.slice(0, 120)); }
+    if (!resp.ok) { const t = await resp.text().catch(() => ''); throw new Error(aiProviderName(cfg) + ' ' + resp.status + ': ' + t.slice(0, 120)); }
     const data = await resp.json();
     return (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || '';
   } finally { clearTimeout(timer); }
@@ -143,7 +172,7 @@ async function callDS(messages, maxTokens) {
 async function screenJob(cfg, job) {
   const sys = '你是资深求职助手。请完全依据下面提供的【求职者简历】，判断某个岗位是否值得该求职者投递。\n【判断标准·适中】保留(match=true)：岗位方向与求职者简历的专业/技能/经历相关，且求职者的经验年限、学历、级别够得着该岗位（不超纲）。剔除(match=false)：方向与简历明显无关；岗位要求的经验/学历/硬技能明显超出简历；岗位级别明显高于求职者当前水平。请依据简历本身判断，不要套用任何固定行业或级别。\n【输出】只输出一个JSON对象，不要markdown：{"match":true或false,"reason":"一句话理由"}';
   const user = '求职者简历：\n' + resumeFull(cfg) + '\n\n待判断岗位：\n' + jobInfo(job) + '\n\n严格输出JSON。';
-  const raw = await callDS([{ role: 'system', content: sys }, { role: 'user', content: user }], 200);
+  const raw = await callAI([{ role: 'system', content: sys }, { role: 'user', content: user }], 200);
   let p = null;
   try { p = JSON.parse(raw); } catch (e) { const m = raw && raw.match(/\{[\s\S]*\}/); if (m) { try { p = JSON.parse(m[0]); } catch (e2) {} } }
   if (!p) return { match: false, reason: 'AI解析失败' };
@@ -155,7 +184,7 @@ async function genGreetingFromJD(cfg, job, jd) {
   const sys = '你是求职者本人，在BOSS直聘给HR发招呼语。回复会原样发给HR，严禁任何注释、说明、括号备注、字数统计或引导语。\n【格式】1.开头前15字必须是"熟悉XXX、XXX"(填该JD要求且你简历具备的核心技能1-2个)。2.紧接"做过XXX"说明简历里与该岗位相关的具体项目/经历。3.全文80-120字，真诚自然。';
   const jdText = (jd && jd.trim()) ? jd.trim() : ('技能标签：' + (job.tags || []).join('、'));
   const user = '我的简历：\n' + resumeFull(cfg) + '\n\n目标岗位：' + (job.name || '') + (job.company ? ('（' + job.company + '）') : '') + '\n该岗位JD：\n' + jdText + '\n\n请按格式生成一段招呼语，开头必须"熟悉…"，直接输出招呼语本身，不要任何多余内容。';
-  const raw = await callDS([{ role: 'system', content: sys }, { role: 'user', content: user }], 300);
+  const raw = await callAI([{ role: 'system', content: sys }, { role: 'user', content: user }], 300);
   return (raw || '').trim();
 }
 
@@ -180,15 +209,24 @@ function sendToTab(tabId, msg) {
     });
   });
 }
-function waitTabComplete(tabId) {
+function waitTabComplete(tabId, timeoutMs) {
   return new Promise((resolve) => {
     let done = false;
+    const to = setTimeout(finish, timeoutMs || 20000); // 超时兜底：导航失败不卡死流程
     function lis(id, info) {
-      if (!done && id === tabId && info.status === 'complete') { done = true; chrome.tabs.onUpdated.removeListener(lis); setTimeout(resolve, 1200); }
+      if (!done && id === tabId && info.status === 'complete') finish();
+    }
+    function finish() {
+      if (done) return;
+      done = true;
+      clearTimeout(to);
+      chrome.tabs.onUpdated.removeListener(lis);
+      setTimeout(resolve, 1200);
     }
     chrome.tabs.onUpdated.addListener(lis);
     chrome.tabs.get(tabId, (t) => {
-      if (!done && t && t.status === 'complete') { done = true; chrome.tabs.onUpdated.removeListener(lis); setTimeout(resolve, 1200); }
+      if (chrome.runtime.lastError) { chrome.runtime.lastError; } // 主动消费，避免控制台警告
+      if (!done && t && t.status === 'complete') finish();
     });
   });
 }
@@ -246,10 +284,10 @@ function curUrl(tabId) { return new Promise(res => chrome.tabs.get(tabId, t => r
 // ── 流程：收集 + 筛选 ──
 async function runCollect() {
   state.aborted = false; state.paused = false;
-  state.jobs = []; state.screened = []; state.greetings = {}; state.results = [];
+  state.jobs = []; state.screened = []; state.results = [];
   state.phase = 'collecting'; pushPhase();
   const cfg = await getCfg();
-  if (!cfg.dsKey) { log('请先填写 DeepSeek API Key', 'error'); state.phase = 'idle'; pushPhase(); return; }
+  if (!cfg.aiKey) { log('请先填写 AI API Key', 'error'); state.phase = 'idle'; pushPhase(); return; }
   if (!cfg.keyword) { log('请先填写岗位关键词', 'error'); state.phase = 'idle'; pushPhase(); return; }
   if (!(cfg.resumeText || '').trim()) { log('请先在设置里填写"简历文字"（AI筛选和招呼语都需要它）', 'error'); state.phase = 'idle'; pushPhase(); return; }
 
@@ -275,7 +313,7 @@ async function runCollect() {
   }
   if (!ruleResult.passed.length) {
     state.phase = 'review'; pushPhase();
-    await chrome.storage.local.set({ sw_jobs: state.jobs, sw_greetings: state.greetings, sw_screened: state.screened });
+    await chrome.storage.local.set({ sw_jobs: state.jobs, sw_screened: state.screened });
     chrome.runtime.sendMessage({ type: 'SCREENED', screened: state.screened }).catch(() => {});
     log('没有岗位需要 AI 筛选，已进入审核确认', 'success');
     return;
@@ -283,14 +321,14 @@ async function runCollect() {
 
   // 筛选（并发3，带超时）
   state.phase = 'screening'; pushPhase();
-  log('AI 筛选中（DeepSeek）...');
+  log('AI 筛选中（' + aiProviderName(cfg) + '）...');
   let done = 0; const total = ruleResult.passed.length;
   progress(0, total, '筛选');
   const CONC = 3;
   for (let i = 0; i < ruleResult.passed.length; i += CONC) {
     if (state.aborted) break; await waitIfPaused();
     const batch = ruleResult.passed.slice(i, i + CONC);
-    const results = await Promise.allSettled(batch.map(async (job) => {
+    await Promise.all(batch.map(async (job) => {
       const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('筛选超时')), 45000));
       let res;
       try { res = await Promise.race([screenJob(cfg, job), timeout]); }
@@ -298,12 +336,6 @@ async function runCollect() {
       state.screened.push(Object.assign({}, job, { match: res.match, reason: res.reason }));
       done++; progress(done, total, '筛选');
     }));
-    for (let ri = 0; ri < results.length; ri++) {
-      if (results[ri].status === 'rejected' && batch[ri]) {
-        state.screened.push(Object.assign({}, batch[ri], { match: false, reason: '筛选异常:' + results[ri].reason }));
-        done++; progress(done, total, '筛选');
-      }
-    }
   }
   const screenedById = {};
   state.screened.forEach(j => { screenedById[j.id] = j; });
@@ -332,40 +364,50 @@ async function runDeliver(jobIds) {
     const job = findJob(ids[k]);
     if (!job) { log('[' + (k + 1) + '/' + ids.length + '] 找不到岗位数据，跳过', 'warn'); continue; }
     log('[' + (k + 1) + '/' + ids.length + '] ' + job.name + ' - ' + (job.company || ''));
+    let tab = null;
+    try {
+      // 每个岗位开独立 tab，避免交叉污染
+      tab = await chrome.tabs.create({ url: searchUrl });
+      await waitTabComplete(tab.id);
+      await sleep(2000);
 
-    // 每个岗位开独立 tab，避免交叉污染
-    let tab = await chrome.tabs.create({ url: searchUrl });
-    await waitTabComplete(tab.id);
-    await sleep(2000);
+      const inj1 = await ensureInjected(tab.id, 'src/content-search.js');
+      if (!inj1) { recordFail(job, 'content-search 注入失败'); throw new Error('content-search 注入失败'); }
+      log('  读取岗位JD...');
+      const jdr = await sendToTab(tab.id, { type: 'OPEN_JD', job: job });
+      if (!jdr || !jdr.success) { recordFail(job, (jdr && jdr.error) || 'JD读取失败'); log('  JD读取失败：' + (jdr && jdr.error), 'error'); continue; }
+      const jd = jdr.jd || '';
 
-    const inj1 = await ensureInjected(tab.id, 'src/content-search.js');
-    if (!inj1) { recordFail(job, 'content-search 注入失败'); chrome.tabs.remove(tab.id).catch(() => {}); continue; }
-    log('  读取岗位JD...');
-    const jdr = await sendToTab(tab.id, { type: 'OPEN_JD', job: job });
-    if (!jdr || !jdr.success) { recordFail(job, (jdr && jdr.error) || 'JD读取失败'); log('  JD读取失败：' + (jdr && jdr.error), 'error'); chrome.tabs.remove(tab.id).catch(() => {}); progress(k + 1, ids.length, '投递'); continue; }
-    const jd = jdr.jd || '';
+      progress(k + 1, ids.length, '投递 [' + job.name + ']');
+      log('  AI生成专属招呼语...');
+      let greeting = '';
+      try { greeting = await genGreetingFromJD(cfg, job, jd); } catch (e) { log('  生成失败：' + e.message, 'error'); }
+      if (!greeting) { recordFail(job, '招呼语生成失败'); continue; }
 
-    progress(k + 1, ids.length, '投递 [' + job.name + ']');
-    log('  AI生成专属招呼语...');
-    let greeting = '';
-    try { greeting = await genGreetingFromJD(cfg, job, jd); } catch (e) { log('  生成失败：' + e.message, 'error'); }
-    if (!greeting) { recordFail(job, '招呼语生成失败'); chrome.tabs.remove(tab.id).catch(() => {}); continue; }
+      log('  建立联系（立即沟通 → 继续沟通）...');
+      const goR = await sendToTab(tab.id, { type: 'GO_CHAT', job: job });
+      if (!goR || !goR.success) { recordFail(job, (goR && goR.error) || '建联失败'); log('  建联失败：' + (goR && goR.error), 'error'); continue; }
+      await waitTabComplete(tab.id); await sleep(2500);
 
-    log('  建立联系（立即沟通 → 继续沟通）...');
-    const goR = await sendToTab(tab.id, { type: 'GO_CHAT', job: job });
-    if (!goR || !goR.success) { recordFail(job, (goR && goR.error) || '建联失败'); chrome.tabs.remove(tab.id).catch(() => {}); continue; }
-    await waitTabComplete(tab.id); await sleep(2500);
-
-    const u = await curUrl(tab.id);
-    if (u.indexOf('/web/geek/chat') < 0) { recordFail(job, '未跳转聊天页'); chrome.tabs.remove(tab.id).catch(() => {}); continue; }
-    const inj2 = await ensureInjected(tab.id, 'src/content-chat.js');
-    if (!inj2) { recordFail(job, 'content-chat 注入失败'); chrome.tabs.remove(tab.id).catch(() => {}); continue; }
-    log('  发简历图片 + 招呼语...');
-    const r = await sendToTab(tab.id, { type: 'SEND_ACTIVE', image: cfg.resumeImage || '', greeting: greeting });
-    if (r && r.success) { recordOk(job); state.processed[job.id] = 1; await chrome.storage.local.set({ processed: state.processed }); log('  ✓ 投递成功', 'success'); }
-    else { recordFail(job, (r && r.error) || '发送失败'); log('  失败：' + (r && r.error), 'error'); }
-
-    chrome.tabs.remove(tab.id).catch(() => {});
+      const u = await curUrl(tab.id);
+      if (u.indexOf('/web/geek/chat') < 0) { recordFail(job, '未跳转聊天页'); log('  未跳转聊天页，跳过', 'warn'); continue; }
+      const inj2 = await ensureInjected(tab.id, 'src/content-chat.js');
+      if (!inj2) { recordFail(job, 'content-chat 注入失败'); continue; }
+      log('  发简历图片 + 招呼语...');
+      const r = await sendToTab(tab.id, { type: 'SEND_ACTIVE', image: cfg.resumeImage || '', greeting: greeting });
+      if (r && r.success) {
+        recordOk(job); state.processed[job.id] = 1; await chrome.storage.local.set({ processed: state.processed });
+        log('  ✓ 投递成功', 'success');
+        if (r.imageOk === false) log('  ⚠ 简历图片发送失败（' + (r.imgErr || '未知原因') + '），仅发送了招呼语', 'warn');
+      }
+      else { recordFail(job, (r && r.error) || '发送失败'); log('  失败：' + (r && r.error), 'error'); }
+    } catch (e) {
+      const emsg = (e && e.message) ? e.message : String(e);
+      if (job && !state.results.some(x => x.id === job.id)) recordFail(job, '投递异常：' + emsg);
+      log('  投递异常：' + emsg, 'error');
+    } finally {
+      if (tab && tab.id) chrome.tabs.remove(tab.id).catch(() => {});
+    }
     await rand(2500, 4500);
   }
   finishDeliver();
@@ -381,14 +423,33 @@ function finishDeliver() {
 }
 
 // ── 消息入口 ──
+function onFlowError(e) {
+  log('流程异常：' + (e && e.message ? e.message : e), 'error');
+  state.phase = 'idle'; pushPhase();
+}
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (msg.type === 'START_COLLECT') { runCollect(); sendResponse({ ok: true }); return; }
-  if (msg.type === 'START_DELIVER') { runDeliver(msg.jobIds); sendResponse({ ok: true }); return; }
+  if (msg.type === 'START_COLLECT') { runCollect().catch(onFlowError); sendResponse({ ok: true }); return; }
+  if (msg.type === 'START_DELIVER') { runDeliver(msg.jobIds).catch(onFlowError); sendResponse({ ok: true }); return; }
   if (msg.type === 'PAUSE') { state.paused = true; log('已暂停', 'warn'); sendResponse({ ok: true }); return; }
   if (msg.type === 'RESUME') { state.paused = false; log('继续', 'info'); sendResponse({ ok: true }); return; }
   if (msg.type === 'STOP') { state.aborted = true; state.paused = false; log('已停止', 'warn'); state.phase = 'idle'; pushPhase(); sendResponse({ ok: true }); return; }
-  if (msg.type === 'RESET') { state.processed = {}; chrome.storage.local.set({ processed: {} }); state.jobs = []; state.screened = []; state.results = []; state.phase = 'idle'; pushPhase(); log('已重置（清空已投记录）', 'warn'); sendResponse({ ok: true }); return; }
-  if (msg.type === 'GET_STATE') { sendResponse({ phase: state.phase, screened: state.screened }); return; }
+  if (msg.type === 'RESET') { state.processed = {}; chrome.storage.local.set({ processed: {} }); chrome.storage.local.remove(['sw_jobs', 'sw_screened']); state.jobs = []; state.screened = []; state.results = []; state.phase = 'idle'; pushPhase(); log('已重置（清空已投记录）', 'warn'); sendResponse({ ok: true }); return; }
+  if (msg.type === 'GET_STATE') {
+    // SW 重启后内存为空：惰性从 storage 恢复，侧边栏重开也能接上进度
+    (async () => {
+      try {
+        if (!state.screened.length && !state.jobs.length) {
+          const d = await chrome.storage.local.get(['sw_screened', 'sw_jobs']);
+          if (d.sw_screened && d.sw_screened.length) {
+            state.screened = d.sw_screened;
+            state.jobs = d.sw_jobs || [];
+          }
+        }
+        sendResponse({ phase: state.phase, screened: state.screened });
+      } catch (e) { sendResponse({ phase: state.phase, screened: state.screened }); }
+    })();
+    return true; // 异步响应
+  }
 });
 
 chrome.storage.local.get('processed').then(r => { if (r.processed) state.processed = r.processed; });
